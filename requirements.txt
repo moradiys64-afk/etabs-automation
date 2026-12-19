@@ -1,0 +1,5 @@
+pytest
+openpyxl
+reportlab
+PyQt6
+comtypes; sys_platform == "win32"
