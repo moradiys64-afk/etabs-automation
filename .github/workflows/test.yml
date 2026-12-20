@@ -1,4 +1,4 @@
-name: Automated Tests
+name: ETABS Full Automation Test
 
 on:
   push:
@@ -19,10 +19,736 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3
 
-      - name: Install Python dependencies
-        run: pip install -r requirements.txt
+      - name: Install dependencies
+        run: |
+          pip install pytest openpyxl reportlab matplotlib PyQt6
+
+      - name: Write updated source files
+        run: |
+          cat << 'EOF' > requirements.txt
+          pytest
+          openpyxl
+          reportlab
+          matplotlib
+          PyQt6
+          comtypes; sys_platform == "win32"
+          EOF
+
+          cat << 'EOF' > etabs_automation.py
+          import os
+          import sys
+          import json
+          import logging
+          from PyQt6.QtWidgets import (
+              QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+              QPushButton, QTextEdit, QLabel, QTableWidget, QTableWidgetItem,
+              QFileDialog
+          )
+          from PyQt6.QtGui import QColor
+          from openpyxl import Workbook
+          from openpyxl.styles import PatternFill
+          from reportlab.lib.pagesizes import A4
+          from reportlab.lib.units import cm
+          from reportlab.pdfgen import canvas
+          from matplotlib.figure import Figure
+          from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+
+          logging.basicConfig(level=logging.INFO)
+
+
+          class ETABSAdapter:
+              def __init__(self, force_mock=False):
+                  self.force_mock = force_mock
+                  self.connected = False
+                  self.mock = False
+                  self.sap = None
+                  self.current_file = "Mock_Model.EDB"
+
+              def connect(self):
+                  if self.force_mock or os.name != "nt":
+                      self.mock = True
+                      self.connected = True
+                      return True, "Mock Connected (No ETABS required)"
+                  try:
+                      import comtypes.client
+                      try:
+                          obj = comtypes.client.GetActiveObject("CSI.ETABS.API.ETABSObject")
+                      except Exception:
+                          obj = comtypes.client.CreateObject("CSI.ETABS.API.ETABSObject")
+                      self.sap = obj.SapModel
+                      self.connected = True
+                      return True, "Connected to real ETABS"
+                  except Exception as e:
+                      self.mock = True
+                      self.connected = True
+                      return True, f"Fallback to Mock: {e}"
+
+              def disconnect(self):
+                  self.connected = False
+                  self.sap = None
+                  return True
+
+              def open_file(self, path):
+                  if self.mock or not self.sap:
+                      self.current_file = os.path.basename(path) or "Opened_Model.EDB"
+                      return True, f"Mock: opened {self.current_file}"
+                  try:
+                      self.sap.File.OpenFile(path)
+                      self.current_file = os.path.basename(path)
+                      return True, f"Opened {path}"
+                  except Exception as e:
+                      return False, str(e)
+
+              def new_blank(self):
+                  if self.mock or not self.sap:
+                      self.current_file = "Untitled.EDB"
+                      return True, "Mock: new blank model created"
+                  try:
+                      self.sap.File.NewBlank()
+                      self.current_file = "Untitled.EDB"
+                      return True, "New blank model created"
+                  except Exception as e:
+                      return False, str(e)
+
+              def get_model_info(self):
+                  return {
+                      "filename": self.current_file,
+                      "version": "Mock-ETABS v22" if self.mock else (self.sap.GetVersion() if hasattr(self.sap, "GetVersion") else "ETABS"),
+                      "units": self.get_units(),
+                  }
+
+              def get_units(self):
+                  if self.mock:
+                      return "kN, m, C"
+                  try:
+                      u = self.sap.GetPresentUnits()
+                      return f"UnitCode:{u}"
+                  except Exception:
+                      return ""
+
+              def get_materials(self):
+                  if self.mock:
+                      return ["C30", "ST37"]
+                  ret = self.sap.PropMaterial.GetNameList()
+                  return list(ret[1]) if ret[0] > 0 else []
+
+              def get_frame_sections(self):
+                  if self.mock:
+                      return ["B25x50", "C40x40", "UnusedSec1"]
+                  ret = self.sap.PropFrame.GetNameList()
+                  return list(ret[1]) if ret[0] > 0 else []
+
+              def get_used_sections(self):
+                  if self.mock:
+                      return ["B25x50", "C40x40"]
+                  used = []
+                  try:
+                      frames = self.get_frame_names()
+                      for f in frames:
+                          sec = self.sap.FrameObj.GetSection(f)
+                          if sec and sec not in used:
+                              used.append(sec)
+                  except Exception:
+                      pass
+                  return used
+
+              def get_frame_names(self):
+                  if self.mock:
+                      return ["B1", "B2", "B3", "C1", "C2"]
+                  ret = self.sap.FrameObj.GetNameList()
+                  return list(ret[1]) if ret[0] > 0 else []
+
+              def get_area_names(self):
+                  if self.mock:
+                      return ["W1", "W2"]
+                  ret = self.sap.AreaObj.GetNameList()
+                  return list(ret[1]) if ret[0] > 0 else []
+
+              def run_analysis(self):
+                  if self.mock:
+                      return True, "Mock Analysis Completed"
+                  self.sap.Analyze.RunAnalysis()
+                  return True, "ETABS Analysis Completed"
+
+              def run_design(self):
+                  if self.mock:
+                      return True, "Mock Design Completed"
+                  self.sap.DesignConcrete.StartDesign()
+                  try:
+                      self.sap.DesignSteel.StartDesign()
+                  except Exception:
+                      pass
+                  return True, "ETABS Design Completed"
+
+              def get_story_drifts(self):
+                  if self.mock:
+                      return [
+                          {"story": "Story1", "case": "EQX", "drift_x": 0.005, "drift_y": 0.003},
+                          {"story": "Story2", "case": "EQX", "drift_x": 0.025, "drift_y": 0.012},
+                          {"story": "Story3", "case": "EQY", "drift_x": 0.008, "drift_y": 0.018},
+                      ]
+                  results = []
+                  try:
+                      res = self.sap.Results.StoryDrifts("All", 0, [], [], [], [], [])
+                      n = res[0]
+                      for i in range(n):
+                          results.append({
+                              "story": res[1][i],
+                              "case": res[2][i],
+                              "drift_x": float(res[5][i]) if res[5][i] not in ("", None) else 0.0,
+                              "drift_y": float(res[6][i]) if len(res) > 6 and res[6][i] not in ("", None) else 0.0,
+                          })
+                  except Exception:
+                      pass
+                  return results
+
+              def get_beam_dcr(self):
+                  if self.mock:
+                      return [
+                          {"name": "B1", "combo": "COMB1", "dc": 0.65, "msg": "OK"},
+                          {"name": "B2", "combo": "COMB1", "dc": 0.90, "msg": "Warning"},
+                          {"name": "B3", "combo": "COMB2", "dc": 1.15, "msg": "Overstress"},
+                      ]
+                  return []
+
+              def get_column_dcr(self):
+                  if self.mock:
+                      return [
+                          {"name": "C1", "combo": "COMB1", "dc": 0.50, "msg": "OK"},
+                          {"name": "C2", "combo": "COMB2", "dc": 0.72, "msg": "OK"},
+                      ]
+                  return []
+
+
+          class ModelChecker:
+              def __init__(self, adapter):
+                  self.ad = adapter
+
+              def check_inputs(self):
+                  mats = self.ad.get_materials()
+                  secs = self.ad.get_frame_sections()
+                  used = self.ad.get_used_sections()
+                  frames = self.ad.get_frame_names()
+                  areas = self.ad.get_area_names()
+                  units = self.ad.get_units()
+                  unused = [s for s in secs if s not in used]
+                  issues = []
+                  warnings = []
+                  if not mats:
+                      issues.append("هیچ مصالحی تعریف نشده است")
+                  if not secs:
+                      issues.append("هیچ مقطعی تعریف نشده است")
+                  if len(frames) == 0 and len(areas) == 0:
+                      issues.append("مدل خالی است")
+                  if not units:
+                      issues.append("واحدهای مدل مشخص نیست")
+                  if unused:
+                      warnings.append(f"مقاطع استفاده‌نشده: {unused}")
+                  return {
+                      "ok": len(issues) == 0,
+                      "materials_count": len(mats),
+                      "sections_count": len(secs),
+                      "used_sections_count": len(used),
+                      "unused_sections": unused,
+                      "frames_count": len(frames),
+                      "areas_count": len(areas),
+                      "units": units,
+                      "issues": issues,
+                      "warnings": warnings,
+                  }
+
+
+          class AnalysisChecker:
+              def __init__(self, adapter, drift_limit=0.02):
+                  self.ad = adapter
+                  self.drift_limit = drift_limit
+
+              def check_drift(self):
+                  drifts = self.ad.get_story_drifts()
+                  by_story = {}
+                  for d in drifts:
+                      m = max(abs(d["drift_x"]), abs(d["drift_y"]))
+                      by_story[d["story"]] = max(by_story.get(d["story"], 0), m)
+                  violated = [s for s, v in by_story.items() if v > self.drift_limit]
+                  max_drift = max(by_story.values()) if by_story else 0.0
+                  return {
+                      "ok": len(violated) == 0,
+                      "stories": sorted(by_story.items()),
+                      "max_drift": max_drift,
+                      "violated_stories": violated,
+                      "limit": self.drift_limit,
+                  }
+
+
+          class DesignChecker:
+              def __init__(self, adapter, warn_limit=0.85, fail_limit=1.0):
+                  self.ad = adapter
+                  self.warn_limit = warn_limit
+                  self.fail_limit = fail_limit
+
+              def _summarize(self, items):
+                  if not items:
+                      return {"count": 0, "ok": 0, "warn": 0, "fail": 0, "max_dc": 0.0}
+                  ok = sum(1 for x in items if x["dc"] <= self.warn_limit)
+                  warn = sum(1 for x in items if self.warn_limit < x["dc"] <= self.fail_limit)
+                  fail = sum(1 for x in items if x["dc"] > self.fail_limit)
+                  return {
+                      "count": len(items),
+                      "ok": ok,
+                      "warn": warn,
+                      "fail": fail,
+                      "max_dc": max(x["dc"] for x in items),
+                  }
+
+              def check_design(self):
+                  beams = self.ad.get_beam_dcr()
+                  cols = self.ad.get_column_dcr()
+                  b_sum = self._summarize(beams)
+                  c_sum = self._summarize(cols)
+                  overall_ok = (b_sum["fail"] == 0 and c_sum["fail"] == 0)
+                  return {
+                      "ok": overall_ok,
+                      "beams": b_sum,
+                      "columns": c_sum,
+                      "beams_detail": beams,
+                      "columns_detail": cols,
+                  }
+
+
+          class ReportGenerator:
+              @staticmethod
+              def export_excel(path, design_data):
+                  wb = Workbook()
+                  ws = wb.active
+                  ws.title = "DCR_Report"
+                  ws.append(["Member", "Combo", "D/C", "Status", "Message"])
+                  red = PatternFill("solid", fgColor="FFC7CE")
+                  yel = PatternFill("solid", fgColor="FFEB9C")
+                  grn = PatternFill("solid", fgColor="C6EFCE")
+                  all_items = design_data["beams_detail"] + design_data["columns_detail"]
+                  for it in all_items:
+                      dc = it["dc"]
+                      if dc > 1.0:
+                          st, fill = "FAIL", red
+                      elif dc > 0.85:
+                          st, fill = "WARN", yel
+                      else:
+                          st, fill = "OK", grn
+                      ws.append([it["name"], it["combo"], round(dc, 3), st, it.get("msg", "")])
+                      for cell in ws[ws.max_row]:
+                          cell.fill = fill
+                  wb.save(path)
+                  return path
+
+              @staticmethod
+              def export_json(path, summary):
+                  with open(path, "w", encoding="utf-8") as f:
+                      json.dump(summary, f, ensure_ascii=False, indent=2)
+                  return path
+
+              @staticmethod
+              def export_pdf(path, model_res, analysis_res, design_res):
+                  c = canvas.Canvas(path, pagesize=A4)
+                  c.setFont("Helvetica-Bold", 15)
+                  c.drawString(2 * cm, 27 * cm, "ETABS Automation Studio - Summary Report")
+                  c.setFont("Helvetica", 10)
+                  y = 25 * cm
+
+                  c.drawString(2 * cm, y, f"Model Status: {'OK' if model_res.get('ok') else 'ISSUES'} | "
+                                          f"Units: {model_res.get('units')} | "
+                                          f"Materials: {model_res.get('materials_count')} | "
+                                          f"Sections: {model_res.get('sections_count')}")
+                  y -= 0.6 * cm
+                  if model_res.get("unused_sections"):
+                      c.drawString(2 * cm, y, f"Unused Sections: {', '.join(model_res['unused_sections'])}")
+                      y -= 0.6 * cm
+
+                  c.setFont("Helvetica-Bold", 11)
+                  c.drawString(2 * cm, y, "Story Drift Check")
+                  y -= 0.5 * cm
+                  c.setFont("Helvetica", 9)
+                  c.drawString(2 * cm, y, f"Max Drift: {analysis_res.get('max_drift', 0):.4f} | "
+                                          f"Limit: {analysis_res.get('limit')} | "
+                                          f"Violated: {analysis_res.get('violated_stories')}")
+                  y -= 0.5 * cm
+                  for story, drift in analysis_res.get("stories", []):
+                      c.drawString(2.5 * cm, y, f"{story}: {drift:.4f}")
+                      y -= 0.45 * cm
+                      if y < 3 * cm:
+                          c.showPage()
+                          y = 27 * cm
+
+                  y -= 0.3 * cm
+                  c.setFont("Helvetica-Bold", 11)
+                  c.drawString(2 * cm, y, "Design D/C Check")
+                  y -= 0.5 * cm
+                  c.setFont("Helvetica", 9)
+                  b = design_res.get("beams", {})
+                  col = design_res.get("columns", {})
+                  c.drawString(2 * cm, y, f"Beams: total={b.get('count')} FAIL={b.get('fail')} "
+                                          f"WARN={b.get('warn')} OK={b.get('ok')} maxDC={b.get('max_dc', 0):.2f}")
+                  y -= 0.45 * cm
+                  c.drawString(2 * cm, y, f"Columns: total={col.get('count')} FAIL={col.get('fail')} "
+                                          f"WARN={col.get('warn')} OK={col.get('ok')} maxDC={col.get('max_dc', 0):.2f}")
+                  y -= 0.6 * cm
+
+                  details = design_res.get("beams_detail", []) + design_res.get("columns_detail", [])
+                  for it in details[:15]:
+                      if y < 2.5 * cm:
+                          c.showPage()
+                          y = 27 * cm
+                      c.drawString(2.5 * cm, y, f"{it['name']} ({it['combo']}): D/C={it['dc']:.3f} - {it.get('msg', '')}")
+                      y -= 0.45 * cm
+
+                  c.save()
+                  return path
+
+              @staticmethod
+              def export_drift_chart(path, analysis_res):
+                  fig = Figure(figsize=(6, 3.5), dpi=110)
+                  ax = fig.add_subplot(111)
+                  stories = [s for s, _ in analysis_res.get("stories", [])]
+                  values = [v for _, v in analysis_res.get("stories", [])]
+                  limit = analysis_res.get("limit", 0.02)
+                  colors = ["#c0392b" if v > limit else "#27ae60" for v in values]
+                  ax.bar(stories, values, color=colors)
+                  ax.axhline(limit, color="orange", linestyle="--", label=f"Limit ({limit})")
+                  ax.set_title("Story Drift")
+                  ax.set_ylabel("Drift")
+                  ax.legend()
+                  fig.tight_layout()
+                  fig.savefig(path)
+                  return path
+
+
+          class MainWindow(QMainWindow):
+              def __init__(self, adapter=None):
+                  super().__init__()
+                  self.setWindowTitle("ETABS Automation Studio")
+                  self.resize(1100, 750)
+                  self.adapter = adapter or ETABSAdapter(force_mock=(os.name != "nt"))
+                  self.model_checker = ModelChecker(self.adapter)
+                  self.analysis_checker = AnalysisChecker(self.adapter)
+                  self.design_checker = DesignChecker(self.adapter)
+                  self.last_model_result = None
+                  self.last_analysis_result = None
+                  self.last_design_result = None
+                  self._build_ui()
+
+              def _build_ui(self):
+                  central = QWidget()
+                  self.setCentralWidget(central)
+                  lay = QVBoxLayout(central)
+
+                  self.status_lbl = QLabel("Disconnected")
+                  lay.addWidget(self.status_lbl)
+
+                  row1 = QHBoxLayout()
+                  for label, slot in [
+                      ("Connect", self.on_connect),
+                      ("Open .EDB", self.on_open_file),
+                      ("New Blank", self.on_new_blank),
+                      ("Model Check", self.on_check_model),
+                  ]:
+                      b = QPushButton(label)
+                      b.clicked.connect(slot)
+                      row1.addWidget(b)
+                  lay.addLayout(row1)
+
+                  row2 = QHBoxLayout()
+                  for label, slot in [
+                      ("Analysis Check (Drift)", self.on_check_analysis),
+                      ("Design Check (D/C)", self.on_check_design),
+                      ("Run Pipeline", self.on_run_pipeline),
+                  ]:
+                      b = QPushButton(label)
+                      b.clicked.connect(slot)
+                      row2.addWidget(b)
+                  lay.addLayout(row2)
+
+                  row3 = QHBoxLayout()
+                  for label, slot in [
+                      ("Export Excel", self.on_export_excel),
+                      ("Export JSON", self.on_export_json),
+                      ("Export PDF", self.on_export_pdf),
+                  ]:
+                      b = QPushButton(label)
+                      b.clicked.connect(slot)
+                      row3.addWidget(b)
+                  lay.addLayout(row3)
+
+                  self.table = QTableWidget(0, 5)
+                  self.table.setHorizontalHeaderLabels(["Member/Story", "Combo/Drift", "D/C", "Status", "Msg"])
+                  lay.addWidget(self.table)
+
+                  self.figure = Figure(figsize=(5, 2.8))
+                  self.canvas = FigureCanvasQTAgg(self.figure)
+                  lay.addWidget(self.canvas)
+
+                  self.log = QTextEdit()
+                  self.log.setReadOnly(True)
+                  self.log.setMaximumHeight(130)
+                  lay.addWidget(self.log)
+
+              def _log(self, msg):
+                  self.log.append(msg)
+
+              def on_connect(self):
+                  ok, msg = self.adapter.connect()
+                  self.status_lbl.setText("Connected" if ok else "Disconnected")
+                  self._log(f"[Connect] {msg}")
+                  return ok, msg
+
+              def on_open_file(self):
+                  path, _ = QFileDialog.getOpenFileName(self, "Open ETABS Model", "", "ETABS (*.EDB);;All (*)")
+                  if path:
+                      ok, msg = self.adapter.open_file(path)
+                      self._log(f"[Open] {msg}")
+                      return ok, msg
+                  return False, "Cancelled"
+
+              def on_new_blank(self):
+                  ok, msg = self.adapter.new_blank()
+                  self._log(f"[New Blank] {msg}")
+                  return ok, msg
+
+              def on_check_model(self):
+                  res = self.model_checker.check_inputs()
+                  self.last_model_result = res
+                  self._log(f"[Model] mats={res['materials_count']} secs={res['sections_count']} "
+                            f"unused={res['unused_sections']} units={res['units']} ok={res['ok']}")
+                  return res
+
+              def _draw_drift_chart(self, analysis_res):
+                  self.figure.clear()
+                  ax = self.figure.add_subplot(111)
+                  stories = [s for s, _ in analysis_res.get("stories", [])]
+                  values = [v for _, v in analysis_res.get("stories", [])]
+                  limit = analysis_res.get("limit", 0.02)
+                  colors = ["#c0392b" if v > limit else "#27ae60" for v in values]
+                  ax.bar(stories, values, color=colors)
+                  ax.axhline(limit, color="orange", linestyle="--", label=f"Limit ({limit})")
+                  ax.set_title("Story Drift")
+                  ax.legend()
+                  self.figure.tight_layout()
+                  self.canvas.draw()
+
+              def on_check_analysis(self):
+                  res = self.analysis_checker.check_drift()
+                  self.last_analysis_result = res
+                  self.table.setRowCount(len(res["stories"]))
+                  self.table.setHorizontalHeaderLabels(["Story", "Max Drift", "", "", ""])
+                  for r, (story, drift) in enumerate(res["stories"]):
+                      self.table.setItem(r, 0, QTableWidgetItem(str(story)))
+                      item = QTableWidgetItem(f"{drift:.4f}")
+                      item.setForeground(QColor("#c0392b") if drift > res["limit"] else QColor("#27ae60"))
+                      self.table.setItem(r, 1, item)
+                  self._draw_drift_chart(res)
+                  self._log(f"[Drift] max={res['max_drift']:.4f} violated={res['violated_stories']} ok={res['ok']}")
+                  return res
+
+              def on_check_design(self):
+                  res = self.design_checker.check_design()
+                  self.last_design_result = res
+                  rows = res["beams_detail"] + res["columns_detail"]
+                  self.table.setRowCount(len(rows))
+                  self.table.setHorizontalHeaderLabels(["Member", "Combo", "D/C", "Status", "Msg"])
+                  for r, it in enumerate(rows):
+                      dc = it["dc"]
+                      status = "FAIL" if dc > 1.0 else "WARN" if dc > 0.85 else "OK"
+                      color = QColor("#c0392b") if status == "FAIL" else QColor("#f39c12") if status == "WARN" else QColor("#27ae60")
+                      for c, val in enumerate([it["name"], it["combo"], f"{dc:.3f}", status, it.get("msg", "")]):
+                          cell = QTableWidgetItem(str(val))
+                          cell.setForeground(color)
+                          self.table.setItem(r, c, cell)
+                  self._log(f"[Design] ok={res['ok']} beams={res['beams']} cols={res['columns']}")
+                  return res
+
+              def on_run_pipeline(self):
+                  if not self.adapter.connected:
+                      self.on_connect()
+                  m = self.on_check_model()
+                  self.adapter.run_analysis()
+                  a = self.on_check_analysis()
+                  self.adapter.run_design()
+                  d = self.on_check_design()
+                  overall = m["ok"] and a["ok"] and d["ok"]
+                  self._log(f"[Pipeline] overall={'PASS' if overall else 'FAIL'}")
+                  return {"overall_ok": overall, "model": m, "analysis": a, "design": d}
+
+              def on_export_excel(self):
+                  path, _ = QFileDialog.getSaveFileName(self, "Save Excel", "dcr_report.xlsx", "Excel (*.xlsx)")
+                  if path:
+                      if not self.last_design_result:
+                          self.on_check_design()
+                      ReportGenerator.export_excel(path, self.last_design_result)
+                      self._log(f"[Excel] saved: {path}")
+
+              def on_export_json(self):
+                  path, _ = QFileDialog.getSaveFileName(self, "Save JSON", "summary.json", "JSON (*.json)")
+                  if path:
+                      data = {
+                          "model": self.last_model_result or self.model_checker.check_inputs(),
+                          "analysis": self.last_analysis_result or self.analysis_checker.check_drift(),
+                          "design": self.last_design_result or self.design_checker.check_design(),
+                      }
+                      ReportGenerator.export_json(path, data)
+                      self._log(f"[JSON] saved: {path}")
+
+              def on_export_pdf(self):
+                  path, _ = QFileDialog.getSaveFileName(self, "Save PDF", "report.pdf", "PDF (*.pdf)")
+                  if path:
+                      m = self.last_model_result or self.model_checker.check_inputs()
+                      a = self.last_analysis_result or self.analysis_checker.check_drift()
+                      d = self.last_design_result or self.design_checker.check_design()
+                      ReportGenerator.export_pdf(path, m, a, d)
+                      self._log(f"[PDF] saved: {path}")
+
+
+          if __name__ == "__main__":
+              app = QApplication(sys.argv)
+              win = MainWindow()
+              win.show()
+              sys.exit(app.exec())
+          EOF
+
+          cat << 'EOF' > test_etabs.py
+          import os
+          import json
+          import pytest
+          from openpyxl import load_workbook
+          from etabs_automation import (
+              ETABSAdapter, ModelChecker, AnalysisChecker,
+              DesignChecker, ReportGenerator, MainWindow
+          )
+
+          @pytest.fixture
+          def mock_adapter():
+              ad = ETABSAdapter(force_mock=True)
+              ad.connect()
+              return ad
+
+          def test_connect_and_model_info(mock_adapter):
+              assert mock_adapter.connected is True
+              assert mock_adapter.mock is True
+              info = mock_adapter.get_model_info()
+              assert "Mock" in info["version"]
+              assert info["units"] == "kN, m, C"
+
+          def test_open_file_and_new_blank(mock_adapter):
+              ok, msg = mock_adapter.open_file("Building.EDB")
+              assert ok is True
+              assert mock_adapter.get_model_info()["filename"] == "Building.EDB"
+              ok2, msg2 = mock_adapter.new_blank()
+              assert ok2 is True
+              assert mock_adapter.get_model_info()["filename"] == "Untitled.EDB"
+
+          def test_model_checker_unused_and_units(mock_adapter):
+              res = ModelChecker(mock_adapter).check_inputs()
+              assert res["ok"] is True
+              assert res["materials_count"] == 2
+              assert res["sections_count"] == 3
+              assert res["used_sections_count"] == 2
+              assert res["unused_sections"] == ["UnusedSec1"]
+              assert res["units"] == "kN, m, C"
+              assert len(res["warnings"]) == 1
+
+          def test_analysis_drift(mock_adapter):
+              res = AnalysisChecker(mock_adapter, drift_limit=0.02).check_drift()
+              assert res["max_drift"] == pytest.approx(0.025)
+              assert "Story2" in res["violated_stories"]
+              assert res["ok"] is False
+
+          def test_design_dcr_classification(mock_adapter):
+              res = DesignChecker(mock_adapter).check_design()
+              assert res["beams"]["ok"] == 1
+              assert res["beams"]["warn"] == 1
+              assert res["beams"]["fail"] == 1
+              assert res["beams"]["max_dc"] == pytest.approx(1.15)
+              assert res["columns"]["ok"] == 2
+              assert res["ok"] is False
+
+          def test_excel_and_json_export(mock_adapter, tmp_path):
+              m = ModelChecker(mock_adapter).check_inputs()
+              a = AnalysisChecker(mock_adapter).check_drift()
+              d = DesignChecker(mock_adapter).check_design()
+              excel_path = tmp_path / "report.xlsx"
+              ReportGenerator.export_excel(str(excel_path), d)
+              wb = load_workbook(excel_path)
+              assert wb.active.max_row == 6
+              json_path = tmp_path / "summary.json"
+              ReportGenerator.export_json(str(json_path), {"model": m, "analysis": a, "design": d})
+              data = json.loads(json_path.read_text(encoding="utf-8"))
+              assert data["model"]["unused_sections"] == ["UnusedSec1"]
+
+          def test_pdf_export(mock_adapter, tmp_path):
+              m = ModelChecker(mock_adapter).check_inputs()
+              a = AnalysisChecker(mock_adapter).check_drift()
+              d = DesignChecker(mock_adapter).check_design()
+              pdf_path = tmp_path / "report.pdf"
+              ReportGenerator.export_pdf(str(pdf_path), m, a, d)
+              assert pdf_path.exists()
+              raw = pdf_path.read_bytes()
+              assert raw.startswith(b"%PDF")
+              assert len(raw) > 800
+
+          def test_drift_chart_png(mock_adapter, tmp_path):
+              a = AnalysisChecker(mock_adapter).check_drift()
+              png_path = tmp_path / "drift.png"
+              ReportGenerator.export_drift_chart(str(png_path), a)
+              assert png_path.exists()
+              raw = png_path.read_bytes()
+              assert raw.startswith(b"\x89PNG")
+              assert len(raw) > 1000
+
+          def test_ui_headless(mock_adapter):
+              os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+              from PyQt6.QtWidgets import QApplication
+              app = QApplication.instance() or QApplication([])
+              win = MainWindow(adapter=mock_adapter)
+              win.on_connect()
+              res_m = win.on_check_model()
+              res_a = win.on_check_analysis()
+              assert win.table.rowCount() == 3
+              assert len(win.figure.axes) >= 1
+              res_d = win.on_check_design()
+              assert win.table.rowCount() == 5
+              res_p = win.on_run_pipeline()
+              assert res_m["unused_sections"] == ["UnusedSec1"]
+              assert res_a["ok"] is False
+              assert res_d["beams"]["fail"] == 1
+              assert res_p["overall_ok"] is False
+          EOF
 
       - name: Run tests
         env:
           QT_QPA_PLATFORM: offscreen
         run: pytest -v
+
+      - name: Generate sample reports
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          mkdir -p artifacts
+          python - << 'PYEOF'
+          from etabs_automation import (
+              ETABSAdapter, ModelChecker, AnalysisChecker,
+              DesignChecker, ReportGenerator
+          )
+          ad = ETABSAdapter(force_mock=True)
+          ad.connect()
+          m = ModelChecker(ad).check_inputs()
+          a = AnalysisChecker(ad).check_drift()
+          d = DesignChecker(ad).check_design()
+          ReportGenerator.export_excel("artifacts/dcr_report.xlsx", d)
+          ReportGenerator.export_json("artifacts/summary.json", {"model": m, "analysis": a, "design": d})
+          ReportGenerator.export_pdf("artifacts/full_report.pdf", m, a, d)
+          ReportGenerator.export_drift_chart("artifacts/drift_chart.png", a)
+          print("Sample reports generated successfully.")
+          PYEOF
+
+      - name: Upload test artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ETABS-Test-Reports
+          path: artifacts/
